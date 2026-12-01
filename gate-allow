@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""gate-allow — build and check allow-lists for ssh-command-gate. Python 3 standard library only.
+
+    gate-allow literal  'COMMAND'                 print the allow line that permits exactly COMMAND
+    gate-allow learned  LEARN_FILE                print one allow line per distinct command in a learn file
+    gate-allow check    ALLOW_FILE LEARN_FILE     replay a learn file against an allow-list; exit 1 on any miss
+    gate-allow test     ALLOW_FILE 'COMMAND'      MATCH / NOMATCH for one command (exit 0 / 1)
+
+COMMAND may contain real newlines (a multi-line script), e.g. "$(cat script.sh)".
+
+The workflow it supports:
+  1. put the gate in `learn` mode and let the automation run its normal cycle (a day, a week);
+  2. `gate-allow learned` → a first allow-list of exact commands; READ it, delete what should not be there,
+     and hand-generalise only what must vary (a number, a unit name) with a TIGHT character class;
+  3. `gate-allow check` the allow-list against the learn file: 0 misses before you switch;
+  4. switch to `enforce`; refusals go to syslog as "ssh-command-gate: DENIED".
+
+Encoding (must equal the gate's, byte for byte): every backslash doubled, every line (the last one too) followed by
+the two characters `\\n`. A line of the allow-list is an ERE that must match the WHOLE encoding (grep -x).
+"""
+import re
+import sys
+
+# ERE metacharacters, escaped so a recorded command becomes a literal pattern
+_META = re.compile(r"([.\[\]()*+?{}|^$\\])")
+
+
+def encode(cmd: str) -> str:
+    """The gate's one-line encoding: printf %s "$CMD" | sed 's/\\\\/\\\\\\\\/g' | awk 'BEGIN{ORS="\\\\n"}1'."""
+    if cmd == "":
+        return ""
+    lines = cmd.replace("\\", "\\\\").split("\n")
+    if cmd.endswith("\n"):          # awk does not emit a record for the text after a final newline
+        lines = lines[:-1]
+    return "".join(line + "\\n" for line in lines)
+
+
+def literal(cmd: str) -> str:
+    """An allow line that matches exactly this command and nothing else."""
+    return _META.sub(r"\\\1", encode(cmd))
+
+
+def _compile(allow_lines):
+    # grep -E -x: each pattern must match the whole line. Python's re is close enough to ERE for the patterns this
+    # tool writes (escaped literals + simple classes); a hand-written pattern using GNU-only syntax may differ.
+    out = []
+    for i, line in enumerate(allow_lines, 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        try:
+            out.append(re.compile(r"(?:" + line + r")\Z"))
+        except re.error as e:
+            sys.exit(f"allow line {i} is not a valid pattern: {e}")
+    return out
+
+
+def _allowed(rx, enc):
+    return bool(enc) and any(r.match(enc) for r in rx)
+
+
+def _records(path):
+    """Encoded commands from a learn file ("<epoch>\\t<encoded command>" per line)."""
+    for rec in open(path, encoding="utf-8", errors="replace").read().splitlines():
+        enc = rec.split("\t", 1)[1] if "\t" in rec else rec
+        if enc and enc != "<interactive shell>":
+            yield enc
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] in ("-h", "--help"):
+        print(__doc__.strip()); return 0
+    op, args = argv[1], argv[2:]
+    if op == "literal" and len(args) == 1:
+        print(literal(args[0])); return 0
+    if op == "learned" and len(args) == 1:
+        seen = []
+        for enc in _records(args[0]):
+            line = _META.sub(r"\\\1", enc)          # the record is ALREADY encoded: only escape it
+            if line not in seen:
+                seen.append(line)
+        print("\n".join(seen)); return 0
+    if op == "check" and len(args) == 2:
+        rx = _compile(open(args[0], encoding="utf-8").read().splitlines())
+        miss = {}
+        for enc in _records(args[1]):
+            if not _allowed(rx, enc):
+                miss[enc] = miss.get(enc, 0) + 1
+        for enc, n in sorted(miss.items(), key=lambda kv: -kv[1]):
+            print(f"MISS {n:5d}  {enc[:240]}")
+        print(f"{len(miss)} distinct command(s) not allowed")
+        return 1 if miss else 0
+    if op == "test" and len(args) == 2:
+        rx = _compile(open(args[0], encoding="utf-8").read().splitlines())
+        ok = _allowed(rx, encode(args[1]))
+        print("MATCH" if ok else "NOMATCH"); return 0 if ok else 1
+    print(__doc__.strip(), file=sys.stderr); return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

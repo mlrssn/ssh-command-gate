@@ -1,0 +1,47 @@
+#!/bin/sh
+# ssh-command-gate — an allow-list for what one SSH key may run.
+#
+# Install it as the FORCED COMMAND of an automation key in authorized_keys (OpenSSH or dropbear):
+#   command="/usr/local/sbin/ssh-command-gate",from="10.0.0.5",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAA... automation
+# sshd then runs this script instead of whatever the client asked for, and hands the request over in
+# $SSH_ORIGINAL_COMMAND. The gate runs it only if the WHOLE command matches one line of the allow-list.
+#
+#   $1 = config dir (default /etc). Files in it:
+#     ssh-command-gate.mode   "learn"   = record every command, then run it (to collect the allow-list)
+#                             "enforce" = run only commands matching a line in ssh-command-gate.allow
+#                             missing / anything else = enforce (fail closed)
+#     ssh-command-gate.allow  one extended regex (ERE) per line, matched against the ENCODED command (below)
+#   learn records ("<epoch>\t<encoded command>" per login): <dir>/ssh-command-gate.learn for a custom dir;
+#     for /etc, /tmp/ssh-command-gate.learn on OpenWrt (RAM) and /var/log/ssh-command-gate.learn elsewhere
+#
+# 🔴 The WHOLE command is matched, never line by line. A command can contain newlines, and a per-line check
+# lets "an allowed line\nanything at all" through (the first version of this gate did exactly that). So the
+# command is first ENCODED to one line: every backslash doubled, every newline written as the two characters
+# \n (the last line ends in \n too), and each allow line must match that entire encoding (grep -x).
+# Build allow lines with gate-allow (it applies the same encoding and escapes the regex characters).
+#
+# Works with busybox sh/sed/awk/grep (OpenWrt) and with GNU tools. Logs to syslog via logger.
+D=${1:-/etc}
+MODE=$(cat "$D/ssh-command-gate.mode" 2>/dev/null || echo enforce)
+# learn records: next to the config for a custom dir; with the default /etc, in RAM on OpenWrt (spare the flash)
+# and in /var/log elsewhere
+if [ "$D" != /etc ]; then LEARN=$D/ssh-command-gate.learn
+elif [ -f /etc/openwrt_release ]; then LEARN=/tmp/ssh-command-gate.learn
+else LEARN=/var/log/ssh-command-gate.learn; fi
+CMD="$SSH_ORIGINAL_COMMAND"
+ENC=$(printf %s "$CMD" | sed 's/\\/\\\\/g' | awk 'BEGIN{ORS="\\n"}1')
+if [ "$MODE" = learn ]; then
+	# one record per login, newlines escaped as \n so a multi-line script stays whole for the allow-list;
+	# recording stops at 20 MB (the command still runs)
+	[ "$({ wc -c < "$LEARN"; } 2>/dev/null || echo 0)" -lt 20971520 ] && \
+		printf '%s\t%s\n' "$(date +%s)" "${ENC:-<interactive shell>}" >> "$LEARN"
+	logger -t ssh-command-gate "LEARN: $(printf %s "${CMD:-<interactive shell>}" | head -c 200)"
+	[ -n "$CMD" ] && exec /bin/sh -c "$CMD"
+	for s in /bin/ash /bin/bash /bin/sh; do [ -x "$s" ] && exec "$s" -l; done
+fi
+if [ -n "$CMD" ] && printf '%s\n' "$ENC" | grep -qxE -f "$D/ssh-command-gate.allow" 2>/dev/null; then
+	exec /bin/sh -c "$CMD"
+fi
+logger -t ssh-command-gate "DENIED: $(printf %s "${CMD:-<interactive shell>}" | head -c 300)"
+echo "not allowed" >&2
+exit 1
